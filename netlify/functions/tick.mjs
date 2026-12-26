@@ -5,12 +5,14 @@ const ema200=c=>c.reduce((e,x)=>e+(x.c-e)*2/201,c[0].c);
 // entered only when price pulls back to the setup's entry level (within 3 candles) and the stop is untouched.
 export async function signal(s){const [c,h]=await Promise.all([klines(s,900,300),klines(s,3600,1000)]);
  const now=Date.now()/1000,a=c.filter(x=>x.t+900<=now),f=h.filter(x=>x.t+3600<=now);
- if(a.length<60||f.length<200||now-(a[a.length-1].t+900)>1000)return null;
+ if(a.length<60||f.length<200||now-(a[a.length-1].t+900)>1000)return{skip:`only ${a.length} 15m and ${f.length} 1H candles, or old data`};
+ let waiting=false;
  const side=f[f.length-1].c>ema200(f)?"BUY":"SELL",up=side=="BUY",price=c[c.length-1].c;
  for(let k=0;k<3;k++){const past=a.slice(0,a.length-k),set=engine.reversal(past).set;if(!set||set.dir!=side)continue;
   const bar=past[past.length-1].t,broken=c.some(x=>x.t>bar&&(up?x.l<=set.sl:x.h>=set.sl));
-  if(!broken&&(up?price<=set.entry&&price>set.sl:price>=set.entry&&price<set.sl))return{d:side,sl:set.sl,bar,price}}
- return null}
+  if(broken)continue;waiting=true;
+  if(up?price<=set.entry&&price>set.sl:price>=set.entry&&price<set.sl)return{d:side,sl:set.sl,bar,price}}
+ return waiting?{waiting}:null}
 // Has the stop or the target been reached since the trade opened? The stop is checked first.
 export function hit(t,candles,price){const up=t.d=="BUY",c=candles.filter(x=>x.t*1000>=t.id);
  const low=Math.min(price,...c.map(x=>x.l)),high=Math.max(price,...c.map(x=>x.h));
@@ -44,31 +46,29 @@ async function run(n,mode,started){
   if(equity<=0){for(const t of b.open)await closeLot(n,mode,auth,t.id,price[t.s]?.p||t.e);
    return updateBot(n,x=>({...x,on:x.mode==mode?false:x.on,note:"Paper account wiped out: all trades closed"}))}}
  if(!active)return;
- const note=text=>updateBot(n,x=>x.on&&x.mode==mode?{...x,note:text}:x);
+ const note=text=>updateBot(n,x=>x.on&&x.mode==mode?{...x,note:text,checked:Date.now()}:x);
  if(!paper)({equity}=await wallet(auth));
  if(equity<K.pause)return note(`No new trades while equity is under $${K.pause}`);
  const pairs=await getPairs(),signals=await Promise.all(pairs.map(p=>signal(p.s).catch(e=>{problem=`${p.s}: ${e.message}`;return null})));
- const opened=[];
- for(let i=0;i<pairs.length;i++){const sig=signals[i],pair=pairs[i];if(!sig)continue;
+ const opened=[],waiting=signals.filter(x=>x?.waiting).length,skipped=signals.filter(x=>x?.skip);
+ if(skipped.length)problem=`${skipped.length} pairs skipped (${skipped[0].skip})`;
+ for(let i=0;i<pairs.length;i++){const sig=signals[i],pair=pairs[i];if(!sig?.d)continue;
   if(Date.now()-started>20000)break;
   const now=await readBot(n);if(!now.on||now.mode!=mode)return;
   const open=now[mode].open,margin=now.margin||K.margin,lev=now.lev||3;
   if(open.length>=K.max)return note(`${K.max} trades open${problem&&". "+problem}`);
   // One trade per pair, and only once per candle.
   if(open.some(t=>t.s==pair.s)||now[mode].rounds[pair.s]==sig.bar)continue;
-  const d=sig.d=="BUY"?1:-1,risk=(sig.price-sig.sl)*d;
-  // Skip if the stop is already passed, or sits too close to where this leverage would liquidate.
-  if(risk<=0||risk/sig.price>.8/lev)continue;
   if(paper&&open.reduce((a,t)=>a+(t.margin||0),margin)>equity){problem="Not enough paper balance for another trade";break}
-  try{await openLot(n,mode,auth,pair,sig.d,sig.price,{margin,lev,sl:sig.sl});opened.push(`${sig.d} ${pair.s}`);
+  try{await openLot(n,mode,auth,pair,sig.d,sig.price,{margin,lev});opened.push(`${sig.d} ${pair.s}`);
    await edit(b=>({...b,rounds:{...b.rounds,[pair.s]:sig.bar}}))}
   catch(e){problem=`${pair.s}: ${e.message}`}}
- await note((opened.length?"Opened "+opened.join(", "):`Watching ${pairs.length} pairs for a sniper entry`)+(problem&&". "+problem))}
+ await note((opened.length?"Opened "+opened.join(", "):`Checked ${pairs.length} pairs: no entry yet, ${waiting} waiting for a pullback`)+(problem&&". "+problem))}
 export default async()=>{const started=Date.now();
  await Promise.all([1,2].map(async n=>{
   // Manual paper trades (gold and forex).
   try{const u=await readPaper(n);if(u.man?.length){const data={};for(const s of new Set(u.man.map(t=>t.s)))data[s]=await candles(60,240,s);await updatePaper(n,u=>manual(u,data))}}
   catch(e){console.error("manual",n,e.message)}
   for(const mode of ["paper","demo","live"])try{await run(n,mode,started)}
-   catch(e){console.error("bot",n,mode,e.message);await updateBot(n,x=>x.mode==mode?{...x,note:e.message}:x).catch(()=>{})}}))};
+   catch(e){console.error("bot",n,mode,e.message);await updateBot(n,x=>x.mode==mode?{...x,note:e.message,checked:Date.now()}:x).catch(()=>{})}}))};
 export const config={schedule:"* * * * *"};

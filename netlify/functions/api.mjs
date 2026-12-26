@@ -2,7 +2,7 @@ import {getStore} from "@netlify/blobs";
 import {createHmac,timingSafeEqual} from "node:crypto";
 import engine from "../../engine.js";
 // Bot rules. target = profit per trade in USDT after fees, max = open trades per account, pause = minimum equity.
-export const K={target:1,max:5,pause:100,margin:20,leverage:[3,5,10],fee:.0006,pairs:15};
+export const K={target:1,stop:3,max:5,pause:100,margin:20,leverage:[3,5,10],fee:.0006,pairs:15};
 export const TF={"1m":60,"5m":300,"15m":900,"30m":1800,"1H":3600,"4H":14400,"1D":86400,"1W":604800};
 // Paper account used by manual trading.
 const fresh=()=>({bal:200,hist:[],man:[]});
@@ -78,12 +78,14 @@ export async function filled(auth,s,link,tries=4){
  return null}
 let lastId=0;
 // Opens one trade. It is saved as pending first, so a timeout can never leave an untracked position.
-export async function openLot(n,mode,auth,pair,d,price,{margin,lev,sl}){
+export async function openLot(n,mode,auth,pair,d,price,{margin,lev}){
  const step=+pair.step,dp=pair.dp,q=+(Math.floor(margin*lev/price/step+1e-9)*step).toFixed(dp);
  // Price where the profit after fees is the target, rounded outwards to Bitget's price step.
  const up=d=="BUY",step_=pair.tick||10**-pair.pdp,round=(v,f)=>+(f(v/step_)*step_).toFixed(pair.pdp);
  const tp=round(up?(price*(1+K.fee)+K.target/q)/(1-K.fee):(price*(1-K.fee)-K.target/q)/(1+K.fee),up?Math.ceil:Math.floor);
- sl=round(sl,Math.round);
+ // Stop sits 3 times as far as the target: most trades reach the target, but each loss is about 3 to 4 wins.
+ const gap=K.stop*Math.abs(tp-price),sl=round(up?price-gap:price+gap,Math.round);
+ if(gap/price>.8/lev)throw Error(`Position too small at ${lev}x: the stop would be near liquidation. Raise the margin`);
  if(q<pair.min||q*price<pair.minValue)throw Error(`$${margin} at ${lev}x is below Bitget's minimum order for ${pair.s}`);
  // Paper trades fill at the latest Bitget price and are never sent to Bitget.
  if(mode=="paper"){const id=lastId=Math.max(Date.now(),lastId+1);return editBook(n,mode,b=>({...b,open:[...b.open,{id,s:pair.s,d,q,e:price,sl,tp,lev,margin}]}))}
@@ -154,7 +156,7 @@ export default async req=>{try{
   if(!K.leverage.includes(lev))throw Error("Leverage must be 3x, 5x or 10x");
   if(b.mode!=cur.mode)throw Error("Account changed on another device, check it and press Start again");
   if(auth){await wallet(auth);await ensureHedge(auth)}
-  await updateBot(n,u=>{if(u.mode!=b.mode)throw Error("Account changed, press Start again");return{...u,on:true,margin,lev,note:"Started. Waiting for a sniper entry"}})}
+  await updateBot(n,u=>{if(u.mode!=b.mode)throw Error("Account changed, press Start again");return{...u,on:true,margin,lev,checked:0,since:Date.now(),note:"Started. Waiting for a sniper entry"}})}
  else if(b.action=="stop")await updateBot(n,u=>({...u,on:false,note:"Stopped. Open trades keep their stop loss and $1 target"}));
  else if(b.action=="mode"){if(!["paper","demo","live"].includes(b.mode))throw Error("Unknown account");
   await updateBot(n,u=>{if(u.on)throw Error("Stop the bot before switching accounts");return{...u,mode:b.mode,note:"Press Start to begin"}})}
@@ -169,7 +171,7 @@ export default async req=>{try{
 }catch(e){return Response.json({error:e.message},{status:500})}};
 // What the screen shows for the selected Bitget account.
 async function view(n){const u=await readBot(n),{open,hist}=u[u.mode],auth=keys(n,u.mode);
- const out={mode:u.mode,on:u.on,margin:u.margin||K.margin,lev:u.lev||3,note:u.note,open,hist,pairs:["XAUUSDT"],account:null,error:""};
+ const out={mode:u.mode,on:u.on,checked:u.checked||0,since:u.since||0,margin:u.margin||K.margin,lev:u.lev||3,note:u.note,open,hist,pairs:["XAUUSDT"],account:null,error:""};
  try{out.pairs=(await getPairs()).map(p=>p.s);const t=await tickers();out.open=open.map(o=>({...o,now:t[o.s]?.p,v:t[o.s]?pnl(o,t[o.s].p):0}));
   if(u.mode=="paper")out.account={wallet:u.paper.bal,equity:u.paper.bal+out.open.reduce((a,o)=>a+o.v,0)};
   else if(auth)out.account=await wallet(auth);else out.error=`No Bitget ${u.mode} API key, secret and passphrase set in Netlify`}
