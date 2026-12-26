@@ -1,15 +1,15 @@
 import {getStore} from "@netlify/blobs";
 import {createHmac,timingSafeEqual} from "node:crypto";
 import engine from "../../engine.js";
-// Bot rules. arm/keep = trailing profit, trend = trades per side per pair, max = open trades per account, pause = minimum equity.
-export const K={arm:2,keep:.7,trend:5,max:10,pause:100,size:100,fee:.00055,pairs:15};
+// Bot rules. target = profit per trade in USDT after fees, max = open trades per account, pause = minimum equity.
+export const K={target:1,max:5,pause:100,margin:20,leverage:[3,5,10],fee:.0006,pairs:15};
 export const TF={"1m":60,"5m":300,"15m":900,"30m":1800,"1H":3600,"4H":14400,"1D":86400,"1W":604800};
 // Paper account used by manual trading.
 const fresh=()=>({bal:200,hist:[],man:[]});
 const book=()=>({open:[],hist:[],rounds:{}});
 // Bitget bot settings, with separate trades and history for paper, demo and live.
 const sim=()=>({...book(),bal:200});
-export const freshBot=()=>({mode:"paper",paper:sim(),on:false,tf:"1m",size:K.size,note:"Press Start to begin",demo:book(),live:book()});
+export const freshBot=()=>({mode:"paper",paper:sim(),on:false,margin:K.margin,lev:3,note:"Press Start to begin",demo:book(),live:book()});
 const store=()=>getStore({name:"gold-bot",consistency:"strong"});
 export function candles(g,count,sym="frxXAUUSD"){return new Promise((ok,no)=>{const ws=new WebSocket("wss://api.derivws.com/trading/v1/options/ws/public");
  const end=(f,v)=>{clearTimeout(timer);ws.close();f(v)},timer=setTimeout(()=>end(no,Error("Price feed timed out")),8000);
@@ -49,13 +49,13 @@ export const klines=async(s,g,limit)=>(await bitget("/api/v3/market/candles",{pa
  .map(c=>({t:c[0]/1000,o:+c[1],h:+c[2],l:+c[3],c:+c[4]})).sort((a,b)=>a.t-b.t);
 export const tickers=async()=>Object.fromEntries((await bitget("/api/v3/market/tickers",{params:{category:CAT}})).map(t=>[t.symbol,{p:+t.lastPrice,turnover:+t.turnover24h}]));
 // XAUUSDT plus the 14 busiest crypto USDT perpetuals by 24h turnover, refreshed hourly.
-export async function getPairs(){const s=store(),old=await s.get("bitget-pairs",{type:"json"});
+export async function getPairs(){const s=store(),old=await s.get("bitget-pairs2",{type:"json"});
  if(old&&Date.now()-old.at<36e5)return old.list;
  try{const all=await bitget("/api/v3/market/instruments",{params:{category:CAT}}),t=await tickers(),stable=["USDC","USDE","USD1"];
   const ok=all.filter(i=>i.quoteCoin=="USDT"&&i.type=="perpetual"&&i.status=="online"&&t[i.symbol]);
   const top=ok.filter(i=>i.symbol!="XAUUSDT"&&i.isRwa!="YES"&&(i.instrumentType||i.symbolType)=="crypto"&&!stable.includes(i.baseCoin)).sort((a,b)=>t[b.symbol].turnover-t[a.symbol].turnover);
-  const list=[...ok.filter(i=>i.symbol=="XAUUSDT"),...top].slice(0,K.pairs).map(i=>({s:i.symbol,step:i.quantityMultiplier,dp:+i.quantityPrecision,min:+i.minOrderQty,minValue:+i.minOrderAmount||0}));
-  await s.setJSON("bitget-pairs",{at:Date.now(),list});return list}
+  const list=[...ok.filter(i=>i.symbol=="XAUUSDT"),...top].slice(0,K.pairs).map(i=>({s:i.symbol,step:i.quantityMultiplier,dp:+i.quantityPrecision,min:+i.minOrderQty,tick:+i.priceMultiplier,pdp:+i.pricePrecision,minValue:+i.minOrderAmount||0}));
+  await s.setJSON("bitget-pairs2",{at:Date.now(),list});return list}
  catch(e){if(old)return old.list;throw e}}
 export async function wallet(auth){const a=await bitget("/api/v3/account/assets",{auth}),equity=+a.accountEquity;
  return{equity,wallet:equity-(+a.unrealisedPnl||0)}}
@@ -66,7 +66,7 @@ const held=async(auth,s,d)=>+((await positions(auth)).find(p=>p.symbol==s&&p.pos
 export async function ensureHedge(auth){if((await bitget("/api/v3/account/settings",{auth})).holdMode!="hedge_mode")
  await bitget("/api/v3/account/set-hold-mode",{auth,body:{holdMode:"hedge_mode"}})}
 export const pnl=(t,p)=>(t.d=="BUY"?p-t.e:t.e-p)*t.q-(t.e+p)*t.q*K.fee;
-const order=(auth,s,d,q,link,close)=>bitget("/api/v3/trade/place-order",{auth,body:{category:CAT,symbol:s,qty:String(q),side:(d=="BUY")!=close?"buy":"sell",orderType:"market",posSide:posSide(d),clientOid:link}});
+const order=(auth,s,d,q,link,close,extra)=>bitget("/api/v3/trade/place-order",{auth,body:{category:CAT,symbol:s,qty:String(q),side:(d=="BUY")!=close?"buy":"sell",orderType:"market",posSide:posSide(d),clientOid:link,...extra}});
 // Looks up what an order really filled at. null = not known yet. Connection errors are thrown, never treated as "no order".
 export async function filled(auth,s,link,tries=4){
  for(let i=0;i<tries;i++){
@@ -78,15 +78,21 @@ export async function filled(auth,s,link,tries=4){
  return null}
 let lastId=0;
 // Opens one trade. It is saved as pending first, so a timeout can never leave an untracked position.
-export async function openLot(n,mode,auth,pair,d,price,size){
- const step=+pair.step,dp=pair.dp,q=+(Math.floor(size/price/step+1e-9)*step).toFixed(dp);
- if(q<pair.min||q*price<pair.minValue)throw Error(`$${size} is below Bitget's minimum order for ${pair.s}`);
+export async function openLot(n,mode,auth,pair,d,price,{margin,lev,sl}){
+ const step=+pair.step,dp=pair.dp,q=+(Math.floor(margin*lev/price/step+1e-9)*step).toFixed(dp);
+ // Price where the profit after fees is the target, rounded outwards to Bitget's price step.
+ const up=d=="BUY",step_=pair.tick||10**-pair.pdp,round=(v,f)=>+(f(v/step_)*step_).toFixed(pair.pdp);
+ const tp=round(up?(price*(1+K.fee)+K.target/q)/(1-K.fee):(price*(1-K.fee)-K.target/q)/(1+K.fee),up?Math.ceil:Math.floor);
+ sl=round(sl,Math.round);
+ if(q<pair.min||q*price<pair.minValue)throw Error(`$${margin} at ${lev}x is below Bitget's minimum order for ${pair.s}`);
  // Paper trades fill at the latest Bitget price and are never sent to Bitget.
- if(mode=="paper"){const id=lastId=Math.max(Date.now(),lastId+1);return editBook(n,mode,b=>({...b,open:[...b.open,{id,s:pair.s,d,q,e:price,peak:0}]}))}
+ if(mode=="paper"){const id=lastId=Math.max(Date.now(),lastId+1);return editBook(n,mode,b=>({...b,open:[...b.open,{id,s:pair.s,d,q,e:price,sl,tp,lev,margin}]}))}
  await ensureHedge(auth);
- const id=lastId=Math.max(Date.now(),lastId+1),link=`gb${n}-${pair.s.slice(0,14)}-${id}`,lot={id,link,s:pair.s,d,q,e:price,peak:0,pending:true};
+ await bitget("/api/v3/account/set-leverage",{auth,body:{category:CAT,symbol:pair.s,leverage:String(lev)}});
+ const id=lastId=Math.max(Date.now(),lastId+1),link=`gb${n}-${pair.s.slice(0,14)}-${id}`,lot={id,link,s:pair.s,d,q,e:price,sl,tp,lev,margin,pending:true};
  await editBook(n,mode,b=>({...b,open:[...b.open,lot]}));
- try{await order(auth,pair.s,d,q,link,false)}
+ // Stop loss and target are held by Bitget, so they work even if this server is down.
+ try{await order(auth,pair.s,d,q,link,false,{stopLoss:String(sl),takeProfit:String(tp)})}
  catch(e){if(e.rejected)await editBook(n,mode,b=>({...b,open:b.open.filter(x=>x.id!=id)}));throw e}
  const f=await filled(auth,pair.s,link).catch(()=>null);
  if(f?.none){await editBook(n,mode,b=>({...b,open:b.open.filter(x=>x.id!=id)}));throw Error("Bitget cancelled the "+pair.s+" order")}
@@ -142,13 +148,14 @@ export default async req=>{try{
  const n=x.n;
  if(b.action=="candles"){if(!/^[A-Z0-9]{2,20}USDT$/.test(b.s)||!TF[b.tf])throw Error("Unknown pair or timeframe");
   return Response.json({candles:await klines(b.s,TF[b.tf],1000)})}
- if(b.action=="start"){const cur=await readBot(n),auth=keys(n,cur.mode),size=+b.size;
+ if(b.action=="start"){const cur=await readBot(n),auth=keys(n,cur.mode),margin=+b.margin,lev=+b.lev;
   if(!auth&&cur.mode!="paper")throw Error(`Add your Bitget ${cur.mode} API key, secret and passphrase in Netlify first`);
-  if(!(size>=5&&size<=100000))throw Error("Trade size must be between 5 and 100000 USDT");
+  if(!(margin>=5&&margin<=100000))throw Error("Margin per trade must be between 5 and 100000 USDT");
+  if(!K.leverage.includes(lev))throw Error("Leverage must be 3x, 5x or 10x");
   if(b.mode!=cur.mode)throw Error("Account changed on another device, check it and press Start again");
   if(auth){await wallet(auth);await ensureHedge(auth)}
-  await updateBot(n,u=>{if(u.mode!=b.mode)throw Error("Account changed, press Start again");return{...u,on:true,size,tf:b.tf=="5m"?"5m":"1m",note:"Started. First check within a minute"}})}
- else if(b.action=="stop")await updateBot(n,u=>({...u,on:false,note:"Stopped. Open trades still trail"}));
+  await updateBot(n,u=>{if(u.mode!=b.mode)throw Error("Account changed, press Start again");return{...u,on:true,margin,lev,note:"Started. Waiting for a sniper entry"}})}
+ else if(b.action=="stop")await updateBot(n,u=>({...u,on:false,note:"Stopped. Open trades keep their stop loss and $1 target"}));
  else if(b.action=="mode"){if(!["paper","demo","live"].includes(b.mode))throw Error("Unknown account");
   await updateBot(n,u=>{if(u.on)throw Error("Stop the bot before switching accounts");return{...u,mode:b.mode,note:"Press Start to begin"}})}
  else if(b.action=="reset"){const cur=await readBot(n);if(!cur.on){await editBook(n,cur.mode,k=>cur.mode=="paper"?sim():{...k,hist:[],rounds:{}});await updatePaper(n,fresh)}}
@@ -162,7 +169,7 @@ export default async req=>{try{
 }catch(e){return Response.json({error:e.message},{status:500})}};
 // What the screen shows for the selected Bitget account.
 async function view(n){const u=await readBot(n),{open,hist}=u[u.mode],auth=keys(n,u.mode);
- const out={mode:u.mode,on:u.on,tf:u.tf,size:u.size,note:u.note,open,hist,pairs:["XAUUSDT"],account:null,error:""};
+ const out={mode:u.mode,on:u.on,margin:u.margin||K.margin,lev:u.lev||3,note:u.note,open,hist,pairs:["XAUUSDT"],account:null,error:""};
  try{out.pairs=(await getPairs()).map(p=>p.s);const t=await tickers();out.open=open.map(o=>({...o,now:t[o.s]?.p,v:t[o.s]?pnl(o,t[o.s].p):0}));
   if(u.mode=="paper")out.account={wallet:u.paper.bal,equity:u.paper.bal+out.open.reduce((a,o)=>a+o.v,0)};
   else if(auth)out.account=await wallet(auth);else out.error=`No Bitget ${u.mode} API key, secret and passphrase set in Netlify`}

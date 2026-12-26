@@ -1,18 +1,20 @@
 import engine from "../../engine.js";
-import {K,TF,candles,manual,readPaper,updatePaper,readBot,updateBot,keys,getPairs,tickers,klines,wallet,positions,posSide,filled,openLot,closeLot,retire,pnl} from "./api.mjs";
+import {K,candles,manual,readPaper,updatePaper,readBot,updateBot,keys,getPairs,tickers,klines,wallet,positions,posSide,filled,openLot,closeLot,retire,pnl} from "./api.mjs";
 const ema200=c=>c.reduce((e,x)=>e+(x.c-e)*2/201,c[0].c);
-// Same entry rules as before, applied to each pair: follow the 15m trend for 5 trades, then take the opposite side.
-export function decide(round={},open,dirs,bar,side){
- let r={side:round.side,with:round.with||0,against:round.against||0,bar:round.bar};
- if(r.side!=side||(r.with>=K.trend&&!open.some(t=>t.d==side)))r={...r,side,with:0,against:0};
- const hedge=r.with>=K.trend||open.filter(t=>t.d==side).length>=K.trend,want=hedge?(side=="BUY"?"SELL":"BUY"):side;
- if(bar==r.bar||!dirs.includes(want))return{round:r};
- return{round:r,want,next:{...r,bar,with:r.with+(hedge?0:1),against:r.against+(hedge?1:0)}}}
-async function signal(s,tf){const g=TF[tf],[c,m15]=await Promise.all([klines(s,g,401),klines(s,900,1000)]);
- if(!c.length||Date.now()/1000-c[c.length-1].t>g+180)return null;
- const a=c.slice(0,-1),h=m15.slice(0,-1);if(a.length<60||h.length<200)return null;
- const dirs=[engine.crt(a),engine.reversal(a).set,engine.trend(a).set].filter(Boolean).map(x=>x.dir);
- return{dirs,bar:a[a.length-1].t,side:h[h.length-1].c>ema200(h)?"BUY":"SELL",price:c[c.length-1].c}}
+// Sniper entry: a 15m liquidity sweep with a momentum close, in the direction of the 1H 200 EMA,
+// entered only when price pulls back to the setup's entry level (within 3 candles) and the stop is untouched.
+export async function signal(s){const [c,h]=await Promise.all([klines(s,900,300),klines(s,3600,1000)]);
+ const now=Date.now()/1000,a=c.filter(x=>x.t+900<=now),f=h.filter(x=>x.t+3600<=now);
+ if(a.length<60||f.length<200||now-(a[a.length-1].t+900)>1000)return null;
+ const side=f[f.length-1].c>ema200(f)?"BUY":"SELL",up=side=="BUY",price=c[c.length-1].c;
+ for(let k=0;k<3;k++){const past=a.slice(0,a.length-k),set=engine.reversal(past).set;if(!set||set.dir!=side)continue;
+  const bar=past[past.length-1].t,broken=c.some(x=>x.t>bar&&(up?x.l<=set.sl:x.h>=set.sl));
+  if(!broken&&(up?price<=set.entry&&price>set.sl:price>=set.entry&&price<set.sl))return{d:side,sl:set.sl,bar,price}}
+ return null}
+// Has the stop or the target been reached since the trade opened? The stop is checked first.
+export function hit(t,candles,price){const up=t.d=="BUY",c=candles.filter(x=>x.t*1000>=t.id);
+ const low=Math.min(price,...c.map(x=>x.l)),high=Math.max(price,...c.map(x=>x.h));
+ if(up?low<=t.sl:high>=t.sl)return t.sl;if(up?high>=t.tp:low<=t.tp)return t.tp;return null}
 async function run(n,mode,started){
  const u=await readBot(n),active=u.on&&u.mode==mode;
  if(!active&&!u[mode].open.length)return;
@@ -25,17 +27,17 @@ async function run(n,mode,started){
    if((await positions(auth)).some(p=>p.symbol==t.s&&p.posSide==posSide(t.d)&&+p.total>0))continue}
   await edit(b=>({...b,open:!f||f.none?b.open.filter(x=>x.id!=t.id):b.open.map(x=>x.id==t.id?{...x,...f,pending:false}:x)}))}
  const price=await tickers(),held=paper?[]:await positions(auth);
- // Drop trades that were closed or liquidated on Bitget itself.
+ let problem="";
+ const levels={};for(const t of (await readBot(n))[mode].open)if(t.sl&&price[t.s])
+  try{levels[t.id]=hit(t,await klines(t.s,60,10),price[t.s].p)}catch(e){problem=`${t.s}: ${e.message}`}
+ // Record trades that Bitget already closed (stop, target, by hand or liquidation).
  if(!paper)await edit(b=>{const left={};for(const p of held)left[p.symbol+(p.posSide=="long"?"BUY":"SELL")]=+p.total;let k=b;
   for(const t of [...b.open].sort((a,c)=>c.id-a.id)){const key=t.s+t.d;if(t.pending||Date.now()-t.id<30000||Date.now()-t.closing<60000)continue;
-   if((left[key]||0)>=t.q*.999)left[key]-=t.q;else k=retire(k,t,price[t.s]?.p||t.e,{external:true})}
+   if((left[key]||0)>=t.q*.999)left[key]-=t.q;else k=retire(k,t,levels[t.id]||price[t.s]?.p||t.e,{external:true})}
   return k});
- // Trailing profit: arms at $2, then closes when profit falls back to 70% of its peak.
- let problem="";
- for(const t of (await readBot(n))[mode].open){const p=price[t.s]?.p;if(!p||t.pending)continue;const v=pnl(t,p);
-  try{if(t.peak>=K.arm&&v<=Math.max(K.arm,t.peak*K.keep))await closeLot(n,mode,auth,t.id,p);
-   else if(v>t.peak)await edit(b=>({...b,open:b.open.map(x=>x.id==t.id?{...x,peak:v}:x)}))}
-  catch(e){problem=`${t.s}: ${e.message}`}}
+ // Paper trades close at their level here. On Bitget this only catches a stop that did not fire.
+ for(const t of (await readBot(n))[mode].open){const x=levels[t.id];if(!x||t.pending)continue;
+  try{await closeLot(n,mode,auth,t.id,paper?x:price[t.s].p)}catch(e){problem=`${t.s}: ${e.message}`}}
  const float=b=>b.open.reduce((a,t)=>a+(price[t.s]?pnl(t,price[t.s].p):0),0);
  let equity;
  if(paper){const b=(await readBot(n)).paper;equity=b.bal+float(b);
@@ -45,18 +47,23 @@ async function run(n,mode,started){
  const note=text=>updateBot(n,x=>x.on&&x.mode==mode?{...x,note:text}:x);
  if(!paper)({equity}=await wallet(auth));
  if(equity<K.pause)return note(`No new trades while equity is under $${K.pause}`);
- const pairs=await getPairs(),signals=await Promise.all(pairs.map(p=>signal(p.s,u.tf).catch(e=>{problem=`${p.s}: ${e.message}`;return null})));
+ const pairs=await getPairs(),signals=await Promise.all(pairs.map(p=>signal(p.s).catch(e=>{problem=`${p.s}: ${e.message}`;return null})));
  const opened=[];
  for(let i=0;i<pairs.length;i++){const sig=signals[i],pair=pairs[i];if(!sig)continue;
   if(Date.now()-started>20000)break;
   const now=await readBot(n);if(!now.on||now.mode!=mode)return;
-  if(now[mode].open.length>=K.max)return note(`${K.max} trades open${problem&&". "+problem}`);
-  const d=decide(now[mode].rounds[pair.s],now[mode].open.filter(t=>t.s==pair.s),sig.dirs,sig.bar,sig.side);
-  let round=d.round;
-  if(d.want){try{await openLot(n,mode,auth,pair,d.want,sig.price,now.size);round=d.next;opened.push(`${d.want} ${pair.s}`)}
-   catch(e){problem=`${pair.s}: ${e.message}`}}
-  await edit(b=>({...b,rounds:{...b.rounds,[pair.s]:round}}))}
- await note((opened.length?"Opened "+opened.join(", "):`Scanned ${pairs.length} pairs: waiting for setups`)+(problem&&". "+problem))}
+  const open=now[mode].open,margin=now.margin||K.margin,lev=now.lev||3;
+  if(open.length>=K.max)return note(`${K.max} trades open${problem&&". "+problem}`);
+  // One trade per pair, and only once per candle.
+  if(open.some(t=>t.s==pair.s)||now[mode].rounds[pair.s]==sig.bar)continue;
+  const d=sig.d=="BUY"?1:-1,risk=(sig.price-sig.sl)*d;
+  // Skip if the stop is already passed, or sits too close to where this leverage would liquidate.
+  if(risk<=0||risk/sig.price>.8/lev)continue;
+  if(paper&&open.reduce((a,t)=>a+(t.margin||0),margin)>equity){problem="Not enough paper balance for another trade";break}
+  try{await openLot(n,mode,auth,pair,sig.d,sig.price,{margin,lev,sl:sig.sl});opened.push(`${sig.d} ${pair.s}`);
+   await edit(b=>({...b,rounds:{...b.rounds,[pair.s]:sig.bar}}))}
+  catch(e){problem=`${pair.s}: ${e.message}`}}
+ await note((opened.length?"Opened "+opened.join(", "):`Watching ${pairs.length} pairs for a sniper entry`)+(problem&&". "+problem))}
 export default async()=>{const started=Date.now();
  await Promise.all([1,2].map(async n=>{
   // Manual paper trades (gold and forex).
