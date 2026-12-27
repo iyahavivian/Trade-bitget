@@ -1,5 +1,5 @@
 import engine from "../../engine.js";
-import {K,candles,manual,readPaper,updatePaper,readBot,updateBot,keys,getPairs,tickers,klines,wallet,positions,posSide,filled,openLot,closeLot,retire,pnl} from "./api.mjs";
+import {K,candles,manual,readPaper,updatePaper,readBot,updateBot,keys,getPairs,tickers,klines,wallet,positions,posSide,filled,openLot,closeLot,retire,pnl,trail,protect} from "./api.mjs";
 const ema200=c=>c.reduce((e,x)=>e+(x.c-e)*2/201,c[0].c);
 // Sniper entry: a 15m liquidity sweep with a momentum close, in the direction of the 1H 200 EMA,
 // entered only when price pulls back to the setup's entry level (within 3 candles) and the stop is untouched.
@@ -14,7 +14,7 @@ export async function signal(s){const [c,h]=await Promise.all([klines(s,900,300)
   if(up?price<=set.entry&&price>set.sl:price>=set.entry&&price<set.sl)return{d:side,sl:set.sl,bar,price}}
  return waiting?{waiting}:null}
 // Has the stop or the target been reached since the trade opened? The stop is checked first.
-export function hit(t,candles,price){const up=t.d=="BUY",c=candles.filter(x=>x.t*1000>=t.id);
+export function hit(t,candles,price){const up=t.d=="BUY",c=candles.filter(x=>x.t*1000>=(t.slAt||t.id));
  const low=Math.min(price,...c.map(x=>x.l)),high=Math.max(price,...c.map(x=>x.h));
  if(up?low<=t.sl:high>=t.sl)return t.sl;if(up?high>=t.tp:low<=t.tp)return t.tp;return null}
 async function run(n,mode,started){
@@ -30,7 +30,9 @@ async function run(n,mode,started){
   await edit(b=>({...b,open:!f||f.none?b.open.filter(x=>x.id!=t.id):b.open.map(x=>x.id==t.id?{...x,...f,pending:false}:x)}))}
  const price=await tickers(),held=paper?[]:await positions(auth);
  let problem="";
- const levels={};for(const t of (await readBot(n))[mode].open)if(t.sl&&price[t.s])
+ const known=(await readBot(n))[mode].open.filter(t=>!t.manual&&!t.pending&&!t.tp&&price[t.s]);
+ if(known.length){const list=await getPairs();for(const t of known)try{await protect(n,mode,auth,t,list.find(p=>p.s==t.s),price[t.s].p)}catch(e){problem=`${t.s}: ${e.message}`}}
+ const levels={};for(const t of (await readBot(n))[mode].open)if((t.sl||t.tp)&&price[t.s])
   try{levels[t.id]=hit(t,await klines(t.s,60,10),price[t.s].p)}catch(e){problem=`${t.s}: ${e.message}`}
  // Record trades that Bitget already closed (stop, target, by hand or liquidation).
  if(!paper)await edit(b=>{const left={};for(const p of held)left[p.symbol+(p.posSide=="long"?"BUY":"SELL")]=+p.total;let k=b;
@@ -40,6 +42,9 @@ async function run(n,mode,started){
  // Paper trades close at their level here. On Bitget this only catches a stop that did not fire.
  for(const t of (await readBot(n))[mode].open){const x=levels[t.id];if(!x||t.pending)continue;
   try{await closeLot(n,mode,auth,t.id,paper?x:price[t.s].p)}catch(e){problem=`${t.s}: ${e.message}`}}
+ // Trailing profit, checked every minute.
+ for(const t of (await readBot(n))[mode].open){const p=price[t.s]?.p;if(!p||t.pending||!t.tick||t.manual||levels[t.id])continue;const v=pnl(t,p);
+  if(v>=K.arm&&v>(t.peak||0))try{await trail(n,mode,auth,t,v)}catch(e){problem=`${t.s}: ${e.message}`}}
  const float=b=>b.open.reduce((a,t)=>a+(price[t.s]?pnl(t,price[t.s].p):0),0);
  let equity;
  if(paper){const b=(await readBot(n)).paper;equity=b.bal+float(b);
@@ -55,7 +60,7 @@ async function run(n,mode,started){
  for(let i=0;i<pairs.length;i++){const sig=signals[i],pair=pairs[i];if(!sig?.d)continue;
   if(Date.now()-started>20000)break;
   const now=await readBot(n);if(!now.on||now.mode!=mode)return;
-  const open=now[mode].open,margin=now.margin||K.margin,lev=now.lev||3;
+  const open=now[mode].open.filter(t=>!t.manual),margin=now.margin||K.margin,lev=now.lev||3;
   if(open.length>=K.max)return note(`${K.max} trades open${problem&&". "+problem}`);
   // One trade per pair, and only once per candle.
   if(open.some(t=>t.s==pair.s)||now[mode].rounds[pair.s]==sig.bar)continue;
