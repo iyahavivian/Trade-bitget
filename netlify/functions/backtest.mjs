@@ -1,11 +1,16 @@
 // Replays the bot's entries for one pair and compares three exit rules. Read only: places no orders.
 import engine from "../../engine.js";
 import api,{K,bitget,getPairs} from "./api.mjs";
-const DAY=864e5;
+const DAY=864e5,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// Spaced out, and retried after a pause when Bitget says there are too many requests.
+async function ask(params){
+ for(let i=0;;i++){await sleep(120);
+  try{return await bitget("/api/v3/market/history-candles",{params})}
+  catch(e){if(i>=4||!/429|too many/i.test(e.message))throw e;await sleep(1000*(i+1))}}}
 async function history(symbol,interval,sec,from){
  const got=new Map();let end=Date.now();
  while(end>from){
-  const rows=await bitget("/api/v3/market/history-candles",{params:{category:"USDT-FUTURES",symbol,interval,endTime:String(end),limit:"100"}});
+  const rows=await ask({category:"USDT-FUTURES",symbol,interval,endTime:String(end),limit:"100"});
   if(!rows.length)break;
   for(const c of rows)got.set(+c[0],{t:c[0]/1000,o:+c[1],h:+c[2],l:+c[3],c:+c[4]});
   const oldest=Math.min(...rows.map(c=>+c[0]));if(oldest>=end)break;end=oldest-1}
@@ -55,7 +60,7 @@ export default async req=>{try{
  if(!b.s)return Response.json({pairs});
  if(!pairs.includes(b.s))throw Error("Unknown pair");
  const days=Math.min(Math.max(+b.days||21,7),30),from=Date.now()-days*DAY;
- const [m5,m15,h1]=await Promise.all([history(b.s,"5m",300,from),history(b.s,"15m",900,from-DAY),history(b.s,"1H",3600,from-30*DAY)]);
+ const m5=await history(b.s,"5m",300,from),m15=await history(b.s,"15m",900,from-DAY),h1=await history(b.s,"1H",3600,from-30*DAY);
  if(!m5.length||h1.length<200)return Response.json({skip:true});
  return Response.json({start:from/1000,trades:simulate(m5,m15,h1,from/1000,+b.margin||K.margin,+b.lev||3)});
 }catch(e){return Response.json({error:e.message},{status:500})}};
