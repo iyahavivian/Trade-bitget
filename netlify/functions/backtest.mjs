@@ -1,4 +1,4 @@
-// Replays the bot's entries for one pair and compares two trailing rules, both with a $0.50 stop loss. Read only: places no orders.
+// Replays the bot's entries for one pair and compares entry scores 75, 85 and 90, all with the bot's current exits. Read only: places no orders.
 import engine from "../../engine.js";
 import api,{K,bitget,getPairs} from "./api.mjs";
 const DAY=864e5,sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -15,8 +15,7 @@ async function history(symbol,interval,sec,from){
   for(const c of rows)got.set(+c[0],{t:c[0]/1000,o:+c[1],h:+c[2],l:+c[3],c:+c[4]});
   const oldest=Math.min(...rows.map(c=>+c[0]));if(oldest>=end)break;end=oldest-1}
  return [...got.values()].filter(x=>(x.t+sec)*1000<=Date.now()).sort((a,b)=>a.t-b.t)}
-const STOP=.5; // dollars lost at the stop, fees included
-const RULES={current:{arm:1.2},later:{arm:2}};
+const RULES={s75:{min:75},s85:{min:85},s90:{min:90}};
 export function simulate(m5,m15,h1,start,margin,lev){
  const f=K.fee,sets=m15.map((_,i)=>i<60?null:engine.reversal(m15.slice(i-59,i+1)).set);
  let e=h1[0].c;const ema=h1.map(x=>e+=(x.c-e)*2/201);
@@ -29,14 +28,14 @@ export function simulate(m5,m15,h1,start,margin,lev){
    if(!t&&x.t>=start&&h>=200){
     const up=h1[h].c>ema[h],d=up?1:-1;
     for(let k=0;k<3&&a-k>=0;k++){const i=a-k,s=sets[i];
-     if(!s||(s.dir=="BUY")!=up||m15[i].t==used)continue;
+     if(!s||s.conf<rule.min||(s.dir=="BUY")!=up||m15[i].t==used)continue;
      const after=m5.filter(y=>y.t>=m15[i].t+900&&y.t<x.t);
      if(after.some(y=>up?y.l<=s.sl:y.h>=s.sl))continue;
      if((x.o-s.sl)*d<=0||(up?x.l>s.entry:x.h<s.entry))continue;
      const p=up?Math.min(x.o,s.entry):Math.max(x.o,s.entry);
      const q=margin*lev/p;
      const level=money=>up?(p*(1+f)+money/q)/(1-f):(p*(1-f)-money/q)/(1+f);
-     const sl=level(-STOP),tp=level(K.take);
+     const sl=p-d*K.stop*Math.abs(level(K.target)-p),tp=level(K.take);
      t={d,p,q,sl,tp,level,peak:0,at:x.t,fresh:true};used=m15[i].t;break}}
    if(!t)continue;
    const {d,fresh}=t;t.fresh=false;
@@ -46,7 +45,7 @@ export function simulate(m5,m15,h1,start,margin,lev){
    else if(!fresh&&(d>0?x.h>=t.tp:x.l<=t.tp))exit=t.tp;
    if(exit!==null){trades.push({at:t.at,v:(exit-t.p)*d*t.q-(exit+t.p)*t.q*f});t=null;continue}
    const v=(x.c-t.p)*d*t.q-(x.c+t.p)*t.q*f;
-   if(rule.arm&&v>=rule.arm&&v>t.peak){t.peak=v;t.sl=t.level(Math.max(K.floor,v*K.keep))}
+   if(v>=K.arm&&v>t.peak){t.peak=v;t.sl=t.level(Math.max(K.floor,v*K.keep))}
   }
   out[name]=trades}
  return out}
