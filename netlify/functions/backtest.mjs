@@ -1,4 +1,4 @@
-// Replays the bot's entries for one pair and compares three exit rules. Read only: places no orders.
+// Replays the bot's entries for one pair and compares two trailing rules, both with a $0.50 stop loss. Read only: places no orders.
 import engine from "../../engine.js";
 import api,{K,bitget,getPairs} from "./api.mjs";
 const DAY=864e5,sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -15,7 +15,8 @@ async function history(symbol,interval,sec,from){
   for(const c of rows)got.set(+c[0],{t:c[0]/1000,o:+c[1],h:+c[2],l:+c[3],c:+c[4]});
   const oldest=Math.min(...rows.map(c=>+c[0]));if(oldest>=end)break;end=oldest-1}
  return [...got.values()].filter(x=>(x.t+sec)*1000<=Date.now()).sort((a,b)=>a.t-b.t)}
-const RULES={current:{arm:K.arm},later:{arm:2},setup:{}};
+const STOP=.5; // dollars lost at the stop, fees included
+const RULES={current:{arm:1.2},later:{arm:2}};
 export function simulate(m5,m15,h1,start,margin,lev){
  const f=K.fee,sets=m15.map((_,i)=>i<60?null:engine.reversal(m15.slice(i-59,i+1)).set);
  let e=h1[0].c;const ema=h1.map(x=>e+=(x.c-e)*2/201);
@@ -32,12 +33,10 @@ export function simulate(m5,m15,h1,start,margin,lev){
      const after=m5.filter(y=>y.t>=m15[i].t+900&&y.t<x.t);
      if(after.some(y=>up?y.l<=s.sl:y.h>=s.sl))continue;
      if((x.o-s.sl)*d<=0||(up?x.l>s.entry:x.h<s.entry))continue;
-     const p=up?Math.min(x.o,s.entry):Math.max(x.o,s.entry),risk=Math.abs(p-s.sl);
-     // Setup rule: size so a stop costs about $3, never more than 10x the margin.
-     const q=name=="setup"?Math.min(3/(risk+2*p*f),margin*10/p):margin*lev/p;
+     const p=up?Math.min(x.o,s.entry):Math.max(x.o,s.entry);
+     const q=margin*lev/p;
      const level=money=>up?(p*(1+f)+money/q)/(1-f):(p*(1-f)-money/q)/(1+f);
-     const sl=name=="setup"?s.sl:p-d*K.stop*Math.abs(level(K.target)-p);
-     const tp=name=="setup"?p+d*1.5*risk:level(K.take);
+     const sl=level(-STOP),tp=level(K.take);
      t={d,p,q,sl,tp,level,peak:0,at:x.t,fresh:true};used=m15[i].t;break}}
    if(!t)continue;
    const {d,fresh}=t;t.fresh=false;
