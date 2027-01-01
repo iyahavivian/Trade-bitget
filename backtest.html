@@ -2,11 +2,11 @@
 <title>Backtest</title><style>body{background:#0b0f1a;color:#e6e9f0;font:14px system-ui;padding:12px;max-width:700px;margin:auto}
 button,select,input{background:#161e2e;color:#e6e9f0;border:1px solid #232c40;border-radius:8px;padding:8px;width:5em}button{width:auto}
 table{border-collapse:collapse;width:100%;margin-top:12px}td,th{border-bottom:1px solid #232c40;padding:6px;text-align:right}td:first-child{text-align:left}</style></head><body>
-<h3>Exit rule backtest</h3>
+<h3>Exit rule backtest · stop loss $0.50</h3>
 Margin $<input id="m" type="number" value="20"> Leverage <select id="l"><option>3</option><option>5</option><option>10</option></select> Days <input id="d" type="number" value="21">
 <button id="go">Run</button><p id="s"></p><div id="out"></div>
 <script>
-const $=id=>document.getElementById(id),NAMES={current:"Current (trail at $1.20)",later:"Later trail (at $2)",setup:"Setup stop, 1.5x target"};
+const $=id=>document.getElementById(id),NAMES={current:"Trail at $1.20",later:"Trail at $2"};
 let token="";try{token=localStorage.getItem("token")||""}catch{}
 const call=async body=>{const r=await fetch("/.netlify/functions/backtest",{method:"POST",body:JSON.stringify({...body,token})}),j=await r.json().catch(()=>({error:"Server timed out, try fewer days"}));if(!r.ok||j.error)throw Error(j.error||"Failed");return j};
 const sum=a=>a.reduce((x,t)=>x+t.v,0),money=v=>(v<0?"-$":"$")+Math.abs(v).toFixed(2);
@@ -14,7 +14,7 @@ function show(all,half){$("out").innerHTML="<table><tr><th></th><th>Trades</th><
  const a=all[k],w=a.filter(t=>t.v>0),l=a.filter(t=>t.v<=0);
  return "<tr><td>"+[NAMES[k],a.length,a.length?Math.round(w.length/a.length*100):0,money(w.length?sum(w)/w.length:0),money(l.length?sum(l)/l.length:0),money(sum(a)),money(sum(a.filter(t=>t.at<half))),money(sum(a.filter(t=>t.at>=half)))].join("</td><td>")+"</td></tr>"}).join("")+"</table>"}
 $("go").onclick=async()=>{$("go").disabled=true;$("out").innerHTML="";
- const o={margin:+$("m").value,lev:+$("l").value,days:+$("d").value},all={current:[],later:[],setup:[]},failed=[];
+ const o={margin:+$("m").value,lev:+$("l").value,days:+$("d").value},all={current:[],later:[]},failed=[];
  try{if(!token)throw Error("Open the main app and log in first");
   const {pairs}=await call({});let start=0;
   for(let i=0;i<pairs.length;i++){$("s").textContent=`Testing ${pairs[i]} (${i+1}/${pairs.length})…`;
