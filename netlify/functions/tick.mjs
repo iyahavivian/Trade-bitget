@@ -1,5 +1,6 @@
 import engine from "../../engine.js";
 import {K,candles,manual,readPaper,updatePaper,readBot,updateBot,keys,getPairs,tickers,klines,wallet,positions,posSide,filled,openLot,closeLot,retire,pnl,trail,protect} from "./api.mjs";
+const MIN_SCORE=90; // the bot ignores setups that score lower than this
 const ema200=c=>c.reduce((e,x)=>e+(x.c-e)*2/201,c[0].c);
 // Sniper entry: a 15m liquidity sweep with a momentum close, in the direction of the 1H 200 EMA,
 // entered only when price pulls back to the setup's entry level (within 3 candles) and the stop is untouched.
@@ -8,7 +9,7 @@ export async function signal(s){const [c,h]=await Promise.all([klines(s,900,300)
  if(a.length<60||f.length<200||now-(a[a.length-1].t+900)>1000)return{skip:`only ${a.length} 15m and ${f.length} 1H candles, or old data`};
  let waiting=false;
  const side=f[f.length-1].c>ema200(f)?"BUY":"SELL",up=side=="BUY",price=c[c.length-1].c;
- for(let k=0;k<3;k++){const past=a.slice(0,a.length-k),set=engine.reversal(past).set;if(!set||set.dir!=side)continue;
+ for(let k=0;k<3;k++){const past=a.slice(0,a.length-k),set=engine.reversal(past).set;if(!set||set.dir!=side||set.conf<MIN_SCORE)continue;
   const bar=past[past.length-1].t,broken=c.some(x=>x.t>bar&&(up?x.l<=set.sl:x.h>=set.sl));
   if(broken)continue;waiting=true;
   if(up?price<=set.entry&&price>set.sl:price>=set.entry&&price<set.sl)return{d:side,sl:set.sl,bar,price}}
